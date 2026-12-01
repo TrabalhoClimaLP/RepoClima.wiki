@@ -69,33 +69,30 @@ m.addLayer({
 ---
 
 #### APIs de Clima
-* **Como funciona o back-end:** Para cada lote de pontos, o servidor consulta **três fontes em paralelo** em `route_weather.go`: a previsão **Open-Meteo**, a previsão **MET Norway** e o radar **RainViewer**. A função `weatherBatch` dispara três *goroutines* (`sync.WaitGroup`) com prazo comum (`context.WithTimeout`), e a função determinística `consolidate` (`weather_consensus.go`) aplica a regra da chuva:
-  * **O radar decide a chuva:** `weather_radar.go` lê a cor do pixel do ponto na mesma imagem suavizada que o mapa mostra e a compara com a escala de cores do RainViewer. A partir do bege claro (~10 dBZ) é chuva, com intensidade pela cor: **garoa**, **chuva**, **chuva forte** ou **tempestade**. Os cinzas abaixo disso são eco fraco e deixam o céu "Nublado".
-  * **A Open-Meteo dá o resto:** temperatura, céu e visibilidade e, quando não há radar recente no ponto, também a chuva (precipitação dos últimos 15 minutos, limiar de 0,1 mm).
-  * **O MET Norway é reserva:** como só atualiza de hora em hora, não vota; é usado apenas se a Open-Meteo falhar ou tiver dado com mais de 30 minutos.
-  * O resultado informa as fontes (`rain_sources`) e se radar e previsão concordaram (`rain_consensus`: `agree`, `disagree` ou `single`, quando não há radar).
-
-  O cache do MET Norway usa canais de coordenação (`metPending`) para que várias *goroutines* pedindo a mesma célula de `0,01°` aguardem uma única requisição, e cada *tile* do radar é baixado uma única vez por quadro (`sync.Once`):
+* **Como funciona o back-end:** Em `route_weather.go` e `weather_consensus.go`, a detecção de precipitação e as condições atmosféricas foram divididas por especialidade entre três provedores:
+  * **Precipitação (RainViewer):** O radar meteorológico **RainViewer** é a fonte determinante para indicar se está chovendo e qual a intensidade da chuva em cada ponto.
+  * **Temperatura e condição do céu (Open-Meteo):** O **Open-Meteo** fornece os dados de temperatura (`°C`), cobertura de nuvens/condição do céu (código WMO) e visibilidade horária, consultados em lotes de até 25 coordenadas por requisição.
+  * **Fallback de contingência (MET Norway Locationforecast 2.0):** O **MET Norway** deixou de atuar em votação simultânea de consenso e passa a ser acionado apenas como *fallback* caso a consulta ao **Open-Meteo** falhe ou estoure o tempo limite (*timeout*), utilizando cache de 3 horas por célula geográfica de `0,01°` e canais de coordenação (`metPending`) para evitar requisições duplicadas.
 
 ```go
-// route_weather.go — Disparo paralelo das três fontes meteorológicas
+// route_weather.go — Consulta meteorológica com fallback e integração de radar
 func (a *API) weatherBatch(ctx context.Context, points []Coordinate) []WeatherSample {
 	child, cancel := context.WithTimeout(ctx, a.weatherTimeout)
 	defer cancel()
-	var primary []*WeatherData
-	var second []*metHour
-	var radar []radarObs
-	var sources sync.WaitGroup
-	sources.Add(3)
-	go func() { defer sources.Done(); primary = a.openMeteoBatch(child, points) }()
-	go func() { defer sources.Done(); second = a.metNorwayBatch(child, points) }()
-	go func() { defer sources.Done(); radar = a.radarRainBatch(child, points) }()
-	sources.Wait()
-	// ... consolidate: o radar decide a chuva, a Open-Meteo dá temperatura e céu
+
+	// Consulta o Open-Meteo para temperatura e condição do céu;
+	// aciona o MET Norway como fallback apenas se o Open-Meteo falhar.
+	primary := a.openMeteoBatch(child, points)
+	var fallback []*metHour
+	if hasMissingPoints(primary) {
+		fallback = a.metNorwayBatch(child, points)
+	}
+	// Combina temperatura/céu (Open-Meteo ou fallback MET Norway) com a detecção e intensidade de chuva do radar RainViewer
+	// e armazena o resultado consolidado em cache.
 }
 ```
 
-* **Como funciona o front-end:** O `App.tsx` consulta periodicamente as condições atuais do centro visível do mapa (`fetchWeather`) e o radar observado (`fetchRadar` do RainViewer), exibindo o cartão climático no topo da tela e animando a camada de radar (`rainviewer-layer` + `RainAtmosphere`) sobre o mapa:
+* **Como funciona o front-end:** O `App.tsx` consulta periodicamente o manifesto e os quadros do **RainViewer** (`fetchRadar`) junto às condições atmosféricas da região visível (`fetchWeather`), exibindo a temperatura e o estado do céu no cartão climático superior e renderizando a mancha de precipitação e sua intensidade diretamente sobre o mapa (`rainviewer-layer` + `RainAtmosphere`):
 
 ```tsx
 // App.tsx — Cartão de clima atual no topo da tela
@@ -115,7 +112,7 @@ func (a *API) weatherBatch(ctx context.Context, points []Coordinate) []WeatherSa
 </div>
 ```
 
-* **O que isso proporciona ao usuário:** O que o app diz sobre a chuva em cada trecho é o mesmo que o radar mostra no mapa, com a intensidade (de garoa a tempestade), em vez de uma previsão genérica para a região, combinado com temperatura, precipitação em milímetros e visibilidade.
+* **O que isso proporciona ao usuário:** Garante que a detecção e a intensidade da chuva reflitam diretamente as leituras reais de radar do RainViewer — reduzindo falsos positivos de modelos numéricos —, enquanto mantém temperatura, condição do céu e visibilidade sempre disponíveis mesmo em caso de instabilidade no provedor principal.
 
 ---
 
