@@ -41,8 +41,8 @@ O público-alvo engloba qualquer pessoa no Distrito Federal que precise se deslo
 | **TomTom Search API** (`api.tomtom.com`) | Autocompletar preditivo (raio de 15 km), busca semântica por categorias de POIs (raio de 5 km a 15 km, expansível até 20 km) e horários de funcionamento (`nextSevenDays`). | Proxy autenticado no Go; limite de **1 req/s** via canal semáforo e cache de **10 minutos**. |
 | **TomTom Traffic API** (`api.tomtom.com`) | Camada raster transparente de fluxo viário (`/api/traffic/tiles/{z}/{x}/{y}.png`) e amostras vetoriais de velocidade/interdição em até 6 trechos da rota. | Proxy autenticado no Go; até **6 requisições simultâneas** (3 *workers*) e cache de **1 minuto** para *tiles* e segmentos. |
 | **Open-Meteo** (`api.open-meteo.com`) | Fonte meteorológica principal para temperatura, código WMO, precipitação acumulada (15 min) e visibilidade horária. | Consultas em lotes de até **25 coordenadas** por requisição, limite de **8 consultas simultâneas** e cache de **1 minuto**. |
-| **MET Norway Locationforecast 2.0** | Segunda fonte meteorológica para validação cruzada (consenso determinístico de chuva) sem necessidade de chave. | Cache de **3 horas** por célula geográfica de `0,01°` (~1 km), respeitando os termos de uso do provedor. |
-| **RainViewer** (`api.rainviewer.com`) | Manifesto e *tiles* raster de radar meteorológico histórico das últimas 2 horas (intervalos de ~10 min, até zoom 7). | Manifesto em cache de **3 minutos** no back-end; *tiles* carregados sob demanda pelo mapa. |
+| **MET Norway Locationforecast 2.0** | Previsão de reserva, sem necessidade de chave: só é usada quando a Open-Meteo não responde ou tem dado com mais de 30 minutos. Como atualiza de hora em hora, não vota sobre a chuva. | Cache de **3 horas** por célula geográfica de `0,01°` (~1 km), respeitando os termos de uso do provedor. |
+| **RainViewer** (`api.rainviewer.com`) | Manifesto e *tiles* raster de radar meteorológico das últimas 2 horas (intervalos de ~10 min, até zoom 7), exibidos no mapa. O back-end também lê a cor do *tile* mais recente em cada ponto da rota para **decidir se chove e com que intensidade**. | Manifesto em cache de **3 minutos**; cada *tile* do quadro atual é baixado **uma vez** (`sync.Once`) e compartilhado entre as consultas. Quadro com mais de 30 minutos não é usado. |
 | **Nominatim (OSM)** | Busca explícita de endereços e logradouros do Distrito Federal. | Máximo de **1 req/s** e cache de **10 minutos** (nunca usado para autocompletar). |
 
 ---
@@ -51,4 +51,13 @@ O público-alvo engloba qualquer pessoa no Distrito Federal que precise se deslo
 * **Isolamento de Credenciais:** Chaves sensíveis (como `TOMTOM_API_KEY`) permanecem exclusivamente no servidor (`backend/.env.local`), sendo injetadas apenas nas requisições feitas pelo proxy Go — nunca expostas ao navegador ou em mensagens de erro.
 * **Amostragem Meteorológica Paralela:** O trajeto é amostrado por distância acumulada (a cada 1 km em rotas até 25 km, 2,5 km até 100 km e 10 km acima disso), processado por **4 *goroutines* concorrentes** em lotes de até 25 pontos com prazo global de 35 segundos.
 * **Degradação Graciosa e Contratos de Erro:** Falhas ou *timeouts* em APIs secundárias (clima, trânsito ou sugestão de locais) nunca bloqueiam o traçado da rota principal; respostas de erro seguem o padrão estruturado `{"error":{"code":"...","message":"..."}}` com status HTTP semânticos (`400`, `415`, `502`, `504`).
-* **Garantia de Qualidade:** Suíte automatizada de testes unitários e de concorrência em Go (`go test -race`) somada a testes de interface e ponta a ponta (E2E) com **Vitest** e **Playwright**.
+* **Garantia de Qualidade:** Suíte automatizada com **63 testes em Go** (unitários e de concorrência, executados com `go test -race` e APIs externas simuladas por `httptest`), **44 testes unitários** no front-end com **Vitest** e **20 testes de ponta a ponta** (E2E) com **Playwright**. Os comandos estão em [Como Executar a Aplicação Localmente](Como-Executar-a-Aplicação-Localmente).
+
+---
+
+## Limitações Conhecidas
+* **Duração da rota:** o tempo do OSRM não considera o trânsito em tempo real; o trânsito do TomTom aparece no mapa e nos trechos da rota, mas não altera o horário de chegada.
+* **Desvio de vias fechadas:** depende de o OSRM oferecer rotas alternativas, o que é raro em trajetos curtos. Quando todas as alternativas passam pela via fechada, a rota é mantida; o trecho fechado aparece no mapa e no aviso "Via fechada" durante a navegação.
+* **Radar:** a cobertura depende dos radares regionais do RainViewer; sem quadro recente (até 30 min), a chuva volta a ser decidida apenas pela previsão da Open-Meteo.
+* **Previsão no compromisso:** o alerta de chuva usa a previsão horária da Open-Meteo para o horário do evento, não o radar.
+* **Chave do TomTom:** sem `TOMTOM_API_KEY`, o app funciona, mas sem trânsito, busca por categoria e horários de funcionamento.

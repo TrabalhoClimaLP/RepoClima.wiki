@@ -69,21 +69,29 @@ m.addLayer({
 ---
 
 #### APIs de Clima
-* **Como funciona o back-end:** Para evitar falsos positivos de precipitação, o servidor consulta **duas fontes meteorológicas em paralelo** (`Open-Meteo` e `MET Norway Locationforecast 2.0`) em `route_weather.go` e `weather_consensus.go`. A função `weatherBatch` dispara duas *goroutines* simultâneas (`sync.WaitGroup`) e consolida os resultados na função determinística `consolidate`: se ambas as fontes respondem, a chuva só é confirmada quando há consenso entre elas (`primary.Raining && second.raining()`); se apenas uma responder dentro do *timeout*, o sistema degrada graciosamente usando a fonte disponível. Além disso, o cache do MET Norway usa canais de coordenação (`metPending`) para que múltiplas *goroutines* pedindo a mesma célula geográfica de `0,01°` aguardem uma única requisição externa:
+* **Como funciona o back-end:** Para cada lote de pontos, o servidor consulta **três fontes em paralelo** em `route_weather.go`: a previsão **Open-Meteo**, a previsão **MET Norway** e o radar **RainViewer**. A função `weatherBatch` dispara três *goroutines* (`sync.WaitGroup`) com prazo comum (`context.WithTimeout`), e a função determinística `consolidate` (`weather_consensus.go`) aplica a regra da chuva:
+  * **O radar decide a chuva:** `weather_radar.go` lê a cor do pixel do ponto na mesma imagem suavizada que o mapa mostra e a compara com a escala de cores do RainViewer. A partir do bege claro (~10 dBZ) é chuva, com intensidade pela cor: **garoa**, **chuva**, **chuva forte** ou **tempestade**. Os cinzas abaixo disso são eco fraco e deixam o céu "Nublado".
+  * **A Open-Meteo dá o resto:** temperatura, céu e visibilidade e, quando não há radar recente no ponto, também a chuva (precipitação dos últimos 15 minutos, limiar de 0,1 mm).
+  * **O MET Norway é reserva:** como só atualiza de hora em hora, não vota; é usado apenas se a Open-Meteo falhar ou tiver dado com mais de 30 minutos.
+  * O resultado informa as fontes (`rain_sources`) e se radar e previsão concordaram (`rain_consensus`: `agree`, `disagree` ou `single`, quando não há radar).
+
+  O cache do MET Norway usa canais de coordenação (`metPending`) para que várias *goroutines* pedindo a mesma célula de `0,01°` aguardem uma única requisição, e cada *tile* do radar é baixado uma única vez por quadro (`sync.Once`):
 
 ```go
-// route_weather.go — Disparo paralelo das duas fontes meteorológicas
+// route_weather.go — Disparo paralelo das três fontes meteorológicas
 func (a *API) weatherBatch(ctx context.Context, points []Coordinate) []WeatherSample {
 	child, cancel := context.WithTimeout(ctx, a.weatherTimeout)
 	defer cancel()
 	var primary []*WeatherData
 	var second []*metHour
+	var radar []radarObs
 	var sources sync.WaitGroup
-	sources.Add(2)
+	sources.Add(3)
 	go func() { defer sources.Done(); primary = a.openMeteoBatch(child, points) }()
 	go func() { defer sources.Done(); second = a.metNorwayBatch(child, points) }()
+	go func() { defer sources.Done(); radar = a.radarRainBatch(child, points) }()
 	sources.Wait()
-	// ... consolida consenso entre Open-Meteo e MET Norway e salva no cache
+	// ... consolidate: o radar decide a chuva, a Open-Meteo dá temperatura e céu
 }
 ```
 
@@ -107,7 +115,7 @@ func (a *API) weatherBatch(ctx context.Context, points []Coordinate) []WeatherSa
 </div>
 ```
 
-* **O que isso proporciona ao usuário:** Garante maior confiabilidade na detecção de chuva por meio do cruzamento entre dois modelos meteorológicos globais, combinando temperatura, precipitação em milímetros, visibilidade e imagens de radar em tempo real.
+* **O que isso proporciona ao usuário:** O que o app diz sobre a chuva em cada trecho é o mesmo que o radar mostra no mapa, com a intensidade (de garoa a tempestade), em vez de uma previsão genérica para a região, combinado com temperatura, precipitação em milímetros e visibilidade.
 
 ---
 
@@ -155,7 +163,7 @@ for range min(a.workers, (len(missing)+24)/25) {
 }
 ```
 
-* **Como funciona o front-end:** No painel de prévia (`App.tsx`), o componente renderiza uma linha do tempo horizontal (`.weather-timeline`) exibindo temperatura, precipitação (`mm`) e visibilidade para cada trecho. Paralelamente, o `NavigationMap.tsx` cria marcadores interativos (`.route-weather-marker`) ao longo da linha da rota que abrem um *popup* detalhando as fontes consultadas e se houve consenso ou divergência sobre chuva:
+* **Como funciona o front-end:** No painel de prévia (`App.tsx`), o componente renderiza uma linha do tempo horizontal (`.weather-timeline`) exibindo temperatura, precipitação (`mm`) e visibilidade para cada trecho. Paralelamente, o `NavigationMap.tsx` cria marcadores interativos (`.route-weather-marker`) ao longo da linha da rota que abrem um *popup* com condição, temperatura, precipitação, horário do dado e as fontes usadas (por exemplo, "Open-Meteo + RainViewer"), avisando quando a previsão diverge do radar:
 
 ```tsx
 // App.tsx — Linha do tempo meteorológica ponto a ponto na prévia da rota
@@ -176,8 +184,8 @@ for range min(a.workers, (len(missing)+24)/25) {
 ---
 
 ### 4. Opção de rota sem chuva
-* **Como funciona o back-end:** Quando o parâmetro `avoid_rain=true` é enviado na requisição de planejamento de rota, o back-end solicita alternativas de trajeto ao OSRM, executa a amostragem meteorológica (`weatherPool`) sobre cada candidata e seleciona a rota com menor número de pontos com chuva (`rain_points`), retornando metadados (`route_selection.avoided_rain`) que informam se foi possível desviar totalmente da precipitação.
-* **Como funciona o front-end:** O usuário pode ativar a preferência **"Evitar chuva ao traçar rotas"** tanto na tela inicial quanto diretamente na prévia do trajeto por meio da função `toggleAvoidRain` (`App.tsx`), que recalcula a rota mantendo a mesma origem e destino e exibe um *toast* explicando o resultado da seleção:
+* **Como funciona o back-end:** Quando o parâmetro `avoid_rain=true` é enviado na requisição de planejamento de rota, o back-end solicita alternativas de trajeto ao OSRM, executa em paralelo a amostragem meteorológica (`weatherPool`) e o trânsito do TomTom sobre cada candidata e escolhe a melhor (`betterRouteCandidateWithMode` em `route_alternatives.go`): primeiro a que tem menos trechos interditados, depois a com menos pontos e menor intensidade de chuva e, por fim, a mais rápida. Os metadados (`route_selection.avoided_rain`) informam se foi possível desviar totalmente da precipitação.
+* **Como funciona o front-end:** O usuário pode ativar a opção **"Evitar chuva ao traçar rotas"** tanto na tela inicial quanto diretamente na prévia do trajeto por meio da função `toggleAvoidRain` (`App.tsx`). Ela começa sempre desligada, por ser uma escolha para cada viagem. Ao ligar, a rota é recalculada com a mesma origem e destino e um *toast* explica o resultado; quando não há alternativa seca, o aviso aparece em amarelo:
 
 ```tsx
 // App.tsx — Alternância dinâmica para buscar rota alternativa sem chuva
@@ -198,7 +206,7 @@ setToast(
 
 ### 5. Pesquisa de pontos de interesse
 
-* **Como funciona o back-end:** O arquivo `place_suggestions.go` processa tanto sugestões em tempo real (`GET /api/places/suggest`) quanto buscas explícitas (`GET /api/places`). Para termos genéricos (como `"farmácia"`, `"mercado"`, `"posto"`), a função `suggestionCategory` mapeia o texto normalizado para IDs oficiais de categoria POI do TomTom (`/search/2/nearbySearch/.json`), evitando que estabelecimentos sem a palavra-chave no nome (como *"Drogasil"*) sejam omitidos. O servidor solicita até 100 candidatos (`limit=100`), filtra entradas inválidas ou mal classificadas (`nonEstablishment`, `beautyBusinessName`), avalia tempos de deslocamento em lote via OSRM (`travelTimes`) e, caso uma busca genérica encontre menos de 6 locais abertos no raio inicial, amplia o raio automaticamente em até 3 vezes (até 20 km). O acesso à API externa é protegido por um canal com buffer (`gate chan struct{}`) e cache em memória com expiração de 10 minutos:
+* **Como funciona o back-end:** O arquivo `place_suggestions.go` processa tanto sugestões em tempo real (`GET /api/places/suggest`) quanto buscas explícitas (`GET /api/places`). Para termos genéricos (como `"farmácia"`, `"mercado"`, `"posto"`), a função `suggestionCategory` mapeia o texto normalizado para IDs oficiais de categoria POI do TomTom (`/search/2/nearbySearch/.json`), evitando que estabelecimentos sem a palavra-chave no nome (como *"Drogasil"*) sejam omitidos. O servidor solicita até 100 candidatos (`limit=100`), filtra entradas inválidas ou mal classificadas (`nonEstablishment`, `beautyBusinessName`), avalia tempos de deslocamento em lote via OSRM (`travelTimes`) e, caso uma busca genérica encontre menos de 6 locais abertos no raio inicial, triplica o raio uma vez (até no máximo 20 km). O acesso à API externa é protegido por um canal com buffer (`gate chan struct{}`) e cache em memória com expiração de 10 minutos:
 
 ```go
 // place_suggestions.go — Busca por categoria semântica e expansão inteligente de raio

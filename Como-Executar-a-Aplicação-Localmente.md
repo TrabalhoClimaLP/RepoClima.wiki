@@ -73,3 +73,27 @@ make build
 cd backend
 ./bin/repoclima
 ```
+
+---
+
+### Rodando os testes
+Com o back-end e o front-end instalados, a partir da raiz do repositório:
+
+```sh
+make check        # go vet, testes do Go com -race, testes do Vitest e build
+```
+
+Ou separadamente:
+
+```sh
+cd backend && go vet ./... && go test -race ./...
+cd frontend && npm test          # testes unitários (Vitest)
+cd frontend && npm run test:e2e  # testes de ponta a ponta (Playwright)
+```
+
+Os testes do Go simulam todas as APIs externas com `httptest` e rodam sem internet nem chave do TomTom.
+
+---
+
+### Depois de atualizar o código
+Depois de um `git pull`, **reinicie o back-end** (`Ctrl+C` e `go run .` de novo): o servidor que já estava rodando continua com o código antigo, e o app passa a mostrar dados com as regras anteriores (por exemplo, a regra antiga da chuva).
