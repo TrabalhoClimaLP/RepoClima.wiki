@@ -73,4 +73,3 @@ make build
 cd backend
 ./bin/repoclima
 ```
-````[cite: 12]
