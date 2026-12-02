@@ -1,0 +1,20 @@
+### Histórico de Go
+Criada em 2007 por Robert Griesemer, Rob Pike e Ken Thompson no Google e lançada como projeto de código aberto em 2009, a linguagem de programação **Go** (também conhecida como *Golang*) foi concebida para unir:
+* A segurança da checagem estática de tipos e o desempenho próximo ao de linguagens compiladas, como C e C++;
+* A rapidez de compilação e a produtividade de linguagens dinâmicas, como Python.
+
+Desde o lançamento da versão 1.0, em 2012, o Go consolidou-se como uma linguagem projetada nativamente para hardware *multi-core* e aplicações distribuídas em rede.
+
+### Versão de Go Utilizada
+O projeto utiliza o **Go 1.24.0** (lançado em fevereiro de 2025), beneficiando-se tanto das otimizações introduzidas nessa versão quanto de recursos consolidados de sua biblioteca padrão e ferramental:
+* **Mapas de alta performance com *Swiss Tables* no *runtime* (Go 1.24):** O tipo nativo `map` foi reimplementado internamente com *Swiss Tables*, tabelas *hash* que reduzem significativamente o consumo de memória e aceleram operações de leitura, inserção e iteração sem exigir alterações no código-fonte. No **Paondi?**, essa melhoria impacta diretamente a pesquisa de pontos de interesse, que utiliza mapas em memória tanto para armazenar resultados em cache quanto para eliminar estabelecimentos duplicados.
+* **Roteamento expressivo na biblioteca padrão (`http.ServeMux`):** O multiplexador HTTP nativo oferece vinculação explícita de métodos HTTP (`GET`, `POST`, `PATCH`, `DELETE`) e parâmetros dinâmicos diretamente no padrão da rota, dispensando roteadores ou *frameworks* de terceiros. Na funcionalidade de agendamento de compromissos, os endpoints REST (`POST /api/appointments`, `GET /api/appointments`, `PATCH /api/appointments/{id}/origin`, `DELETE /api/appointments/{id}` e `POST /api/notifications/{id}/dismiss`) são registrados e despachados nativamente pelo `http.ServeMux`, isolando cada operação sem dependências externas.
+* **Execução paralela de testes e detector de corridas (`go test -race`):** O ecossistema nativo de testes do Go (com `t.Parallel()` e detecção dinâmica de *race conditions*) permite simular múltiplas requisições simultâneas e validar o acesso concorrente a estruturas compartilhadas. Na suíte de testes de integração e busca concorrente (`TestSuggestionsConcurrentIdenticalQueriesShareProviderResult`), oito *goroutines* disparam exatamente a mesma consulta (`"merc"`) ao mesmo tempo, comprovando que o semáforo (`gate chan struct{}`) e o cache compartilham uma única chamada externa ao provedor sem condições de corrida.
+
+### Por que Go?
+O domínio de aplicação do Go abrange o desenvolvimento de serviços de back-end, comunicação com APIs REST de alta concorrência, sistemas distribuídos, *gateways* e orquestradores focados em operações de entrada e saída (I/O) em rede. Essas características refletem diretamente a arquitetura do **Paondi?**: o servidor back-end gerencia múltiplas requisições simultâneas e orquestra até seis serviços externos (OSRM, Open-Meteo, MET Norway, RainViewer, TomTom e Nominatim) em paralelo às rotinas configuradas pelo usuário.
+
+No contexto da aplicação, destacam-se três frentes principais:
+* **Desenho e verificação de chuva na rota:** O back-end dispara consultas concorrentes para obter a geometria do trajeto e de rotas alternativas (OSRM), cruzar a detecção de precipitação do radar (RainViewer) com os dados atmosféricos (Open-Meteo, com *fallback* no MET Norway) e coletar informações de fluxo de tráfego (TomTom).
+* **Pesquisa de pontos de interesse:** Um canal com *buffer* (`gate chan struct{}`) serializa o acesso à API de busca, respeitando o limite de taxa de requisições (*rate limit*) e compartilhando resultados em cache mesmo sob múltiplas buscas simultâneas.
+* **Monitoramento de compromissos:** Uma *goroutine* independente, controlada por um temporizador periódico (`time.NewTicker`), opera em paralelo ao servidor HTTP para vigiar horários, tempo de deslocamento e previsão de chuva, sem interferir no atendimento das rotas de navegação.
